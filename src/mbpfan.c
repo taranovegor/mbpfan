@@ -264,9 +264,12 @@ static int read_value(const char *path)
 
 static void read_value_str(const char *path, char *str, size_t len)
 {
+    str[0] = '\0';
     FILE *file = fopen(path, "r");
     if (file != NULL) {
-        fgets(str, len, file);
+        if (fgets(str, len, file) == NULL) {
+            str[0] = '\0';
+        }
         fclose(file);
     }
 }
@@ -434,9 +437,11 @@ t_sensors *refresh_sensors(t_sensors *sensors)
     while (tmp != NULL) {
         if (tmp->file != NULL) {
             char buf[16];
-            int len = pread(fileno(tmp->file), buf, sizeof(buf), /*offset=*/0);
-            buf[len] = '\0';
-            tmp->temperature = strtod(buf, NULL);
+            ssize_t len = pread(fileno(tmp->file), buf, sizeof(buf) - 1, /*offset=*/0);
+            if (len >= 0) {
+                buf[len] = '\0';
+                tmp->temperature = strtod(buf, NULL);
+            }
         }
 
         tmp = tmp->next;
