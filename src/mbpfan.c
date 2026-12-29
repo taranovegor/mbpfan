@@ -41,6 +41,7 @@
 #include <syslog.h>
 #include <stdbool.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/syslog.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
@@ -304,6 +305,7 @@ t_fans *retrieve_fans()
 
     int counter = 0;
     int fans_found = 0;
+    int fans_present = 0;
 
     for (counter = 0; counter < NUM_FANS; counter++) {
 
@@ -323,14 +325,25 @@ t_fans *retrieve_fans()
             path_manual = smprintf("%s%d%s", path_begin, counter, path_man_end);
         }
 
-        // check first so fopen("w") never creates an attribute the kernel doesn't expose
-        if (access(path_output, F_OK) == 0) {
-            file = fopen(path_output, "w");
-        }
-
         path_label = smprintf("%s%d%s", path_begin, counter, path_label_end);
         path_fan_min = smprintf("%s%d%s", path_begin, counter, path_min_speed);
         path_fan_max = smprintf("%s%d%s", path_begin, counter, path_max_speed);
+
+        /* Open without O_CREAT, unlike fopen(path, "w"): a missing sysfs
+         * file then fails with ENOENT instead of EACCES. */
+        int fd = open(path_output, O_WRONLY);
+        if (fd >= 0 || errno != ENOENT) {
+            fans_present++;
+            if (fd >= 0) {
+                file = fdopen(fd, "w");
+            }
+            if (file == NULL) {
+                mbp_log(LOG_ERR, "Cannot open %s: %s. Ignoring fan %d.", path_output, strerror(errno), counter);
+                if (fd >= 0) {
+                    close(fd);
+                }
+            }
+        }
 
         if (file != NULL) {
             fan = (t_fans *)malloc(sizeof(t_fans));
@@ -394,7 +407,15 @@ t_fans *retrieve_fans()
     }
 
     if (fans_found == 0) {
-        mbp_log(LOG_CRIT, "mbpfan could not detect any fan. Please contact the developer.");
+        if (fans_present == 0) {
+            mbp_log(LOG_CRIT, "mbpfan could not detect any fan: no %sN%s or %sN%s file exists. "
+                    "This Mac may have no fan, like the 12-inch MacBook, "
+                    "or this version of mbpfan may not support the applesmc layout of this kernel.",
+                    path_begin, path_target_end, path_begin, path_output_end);
+        } else {
+            mbp_log(LOG_CRIT, "mbpfan found %d fan(s) but could not control any. "
+                    "See the errors above; mbpfan needs to run as root.", fans_present);
+        }
         exit(EXIT_FAILURE);
     }
 
@@ -435,13 +456,34 @@ t_sensors *refresh_sensors(t_sensors *sensors)
     t_sensors *tmp = sensors;
 
     while (tmp != NULL) {
+        char buf[16];
+        ssize_t len = -1;
+
         if (tmp->file != NULL) {
-            char buf[16];
-            ssize_t len = pread(fileno(tmp->file), buf, sizeof(buf) - 1, /*offset=*/0);
-            if (len >= 0) {
-                buf[len] = '\0';
-                tmp->temperature = strtod(buf, NULL);
+            len = pread(fileno(tmp->file), buf, sizeof(buf) - 1, /*offset=*/0);
+        }
+
+        if (len < 0) {
+            /* coretemp removes a core's files while the CPU is offline, as
+             * all but the boot CPU are during suspend, and creates new ones
+             * when it comes back. Reads from the old file then fail, and the
+             * last temperature read before suspend, possibly under load,
+             * would drive the fans until mbpfan restarts. Open the path
+             * again; until that works, leave the core out of the maximum. */
+            if (tmp->file != NULL) {
+                fclose(tmp->file);
             }
+            tmp->file = fopen(tmp->path, "r");
+            if (tmp->file != NULL) {
+                len = pread(fileno(tmp->file), buf, sizeof(buf) - 1, /*offset=*/0);
+            }
+        }
+
+        if (len >= 0) {
+            buf[len] = '\0';
+            tmp->temperature = strtod(buf, NULL);
+        } else {
+            tmp->temperature = 0;
         }
 
         tmp = tmp->next;
